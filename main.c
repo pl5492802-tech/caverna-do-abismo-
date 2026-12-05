@@ -1,5 +1,6 @@
 // Caverna do Abismo 3D (port para Xbox 360 com xsdk): caverna de gelo, andar, pular, atacar e vencer os inimigos.
-// Controles: analogico esquerdo anda, direito olha, A pula, X ou RT ataca, Start reinicia, Back sai.
+// Abre no lobby (Jogar / Configuracao / Sair). No jogo: analogico esquerdo anda, direito olha, A pula, X ou RT ataca,
+// Start reinicia, Back volta ao lobby.
 
 #include <math.h>
 #include <stdbool.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 
 #include "cave_shaders.h"
+#include "lobby_data.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -39,6 +41,13 @@ enum {
 	CRYSTALS = 24,
 	STALACTITES = 40,
 	ENEMIES = 8,
+	MENU_VERTS = 256,
+	MENU_INDS = 384,
+	EMBERS = 40,
+	LOBBY_ITEMS = 3,
+	SETTINGS_ITEMS = 3,
+	SENS_MIN = 1,
+	SENS_MAX = 5,
 };
 
 static const int32_t STICK_DEAD_ZONE = 8000;
@@ -110,7 +119,43 @@ typedef struct {
 	Mesh world;
 	Mesh dyn[SETS];
 	Mesh hud[SETS];
+	// Lobby: fundo 1280x720, atlas dos rotulos e brilhos, e o que cada passada desenha.
+	XsdkTexture lobby_bg;
+	XsdkTexture lobby_atlas;
+	XsdkSamplerState clamp;
+	XsdkBlendState blend_off;
+	XsdkBlendState blend_alpha;
+	XsdkBlendState blend_add;
+	Mesh menu_bg[SETS];
+	Mesh menu_alpha[SETS];
+	Mesh menu_add[SETS];
 } Gfx;
+
+typedef enum {
+	SCREEN_LOBBY,
+	SCREEN_SETTINGS,
+	SCREEN_GAME,
+} Screen;
+
+typedef enum {
+	ACTION_NONE,
+	ACTION_PLAY,
+	ACTION_QUIT,
+} Action;
+
+typedef struct {
+	float x, y, vx, vy, life, max_life, size;
+} Ember;
+
+typedef struct {
+	Screen screen;
+	int32_t selected;
+	int32_t setting;
+	float fade;
+	float time;
+	float bar_y;
+	Action action;
+} Menu;
 
 static float world_v[STATIC_VERTS][VERTEX_FLOATS];
 static uint16_t world_i[STATIC_INDS + 2];
@@ -128,6 +173,17 @@ static Player player;
 static uint32_t rng_state = 12345;
 static bool text_ok;
 static Gfx gfx;
+static Menu menu = { .screen = SCREEN_LOBBY, .bar_y = LOBBY_JOGAR_CY - 3.0f };
+static Ember embers[EMBERS];
+static float menu_v[3][MENU_VERTS][VERTEX_FLOATS];
+static uint16_t menu_i[3][MENU_INDS + 2];
+static Builder menu_b[3] = {
+	{ menu_v[0], menu_i[0], 0, 0, MENU_VERTS, MENU_INDS },
+	{ menu_v[1], menu_i[1], 0, 0, MENU_VERTS, MENU_INDS },
+	{ menu_v[2], menu_i[2], 0, 0, MENU_VERTS, MENU_INDS },
+};
+static int32_t look_sensitivity = 3;
+static bool look_inverted;
 
 static float rnd(void)
 {
@@ -165,6 +221,28 @@ static void add_quad(Builder *b, const float p[4][3], const float c[3], float sh
 		v[5] = c[2] * shade;
 		v[6] = k & 1 ? 1.0f : 0.0f;
 		v[7] = k & 2 ? 0.0f : 1.0f;
+	}
+	const uint16_t base = (uint16_t)b->nv;
+	const uint16_t quad[6] = { base, base + 1, base + 2, base + 2, base + 1, base + 3 };
+	memcpy(&b->i[b->ni], quad, sizeof quad);
+	b->nv += 4;
+	b->ni += 6;
+}
+
+static void add_quad_uv(Builder *b, const float p[4][3], const float uv[4][2], const float c[3])
+{
+	if (b->nv + 4 > b->max_v || b->ni + 6 > b->max_i)
+		return;
+	for (uint32_t k = 0; k < 4; k++) {
+		float *const v = b->v[b->nv + k];
+		v[0] = p[k][0];
+		v[1] = p[k][1];
+		v[2] = p[k][2];
+		v[3] = c[0];
+		v[4] = c[1];
+		v[5] = c[2];
+		v[6] = uv[k][0];
+		v[7] = uv[k][1];
 	}
 	const uint16_t base = (uint16_t)b->nv;
 	const uint16_t quad[6] = { base, base + 1, base + 2, base + 2, base + 1, base + 3 };
@@ -346,8 +424,9 @@ static void update(const INPUT_STATE *input, uint16_t pressed)
 		return;
 	const float lx = stick(input->gamepad.thumb_lx);
 	const float ly = stick(input->gamepad.thumb_ly);
-	player.yaw -= stick(input->gamepad.thumb_rx) * 2.6f * DT;
-	player.pitch += stick(input->gamepad.thumb_ry) * 1.8f * DT;
+	const float look_scale = (float)look_sensitivity / 3.0f;
+	player.yaw -= stick(input->gamepad.thumb_rx) * 2.6f * DT * look_scale;
+	player.pitch += stick(input->gamepad.thumb_ry) * 1.8f * DT * look_scale * (look_inverted ? -1.0f : 1.0f);
 	if (player.pitch > 1.2f)
 		player.pitch = 1.2f;
 	if (player.pitch < -1.2f)
@@ -506,9 +585,294 @@ static void draw_text(void)
 	*p = 0;
 	xsdk_text_draw(30, 70, 2, 0xFFFFFFFF, line);
 	if (player.hp <= 0.0f)
-		xsdk_text_draw(380, 330, 4, 0xFFFF4040, "VOCE MORREU\nStart reinicia");
+		xsdk_text_draw(380, 330, 4, 0xFFFF4040, "VOCE MORREU\nStart reinicia\nBack volta ao lobby");
 	else if (player.won)
-		xsdk_text_draw(300, 330, 4, 0xFF80FFFF, "VITORIA!\nStart reinicia");
+		xsdk_text_draw(300, 330, 4, 0xFF80FFFF, "VITORIA!\nStart reinicia\nBack volta ao lobby");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lobby: arte de fundo fixa (1280x720) + rotulos, barra de selecao, chama e brasas desenhados por cima.
+// As coordenadas abaixo sao pixels de 1280x720, origem no canto superior esquerdo.
+
+static const float CREAM[3] = { 0.90f, 0.84f, 0.74f };
+static const float ONE3[3] = { 1.0f, 1.0f, 1.0f };
+
+static float ndc_x(float px)
+{
+	return px / ((float)LOBBY_BG_W * 0.5f) - 1.0f;
+}
+
+static float ndc_y(float py)
+{
+	return 1.0f - py / ((float)LOBBY_BG_H * 0.5f);
+}
+
+// Um sprite do atlas centrado em (cx, cy), w por h pixels; no tamanho natural cai exatamente nos pixels.
+static void add_sprite(Builder *b, uint32_t sprite, float cx, float cy, float w, float h, const float col[3])
+{
+	const LobbyRect r = lobby_rects[sprite];
+	const float left = floorf(cx - w * 0.5f + 0.5f);
+	const float top = floorf(cy - h * 0.5f + 0.5f);
+	const float x0 = ndc_x(left);
+	const float x1 = ndc_x(left + w);
+	const float y1 = ndc_y(top);
+	const float y0 = ndc_y(top + h);
+	const float u0 = (float)r.x / (float)LOBBY_ATLAS_W;
+	const float u1 = (float)(r.x + r.w) / (float)LOBBY_ATLAS_W;
+	const float v0 = (float)r.y / (float)LOBBY_ATLAS_H;
+	const float v1 = (float)(r.y + r.h) / (float)LOBBY_ATLAS_H;
+	const float p[4][3] = { { x0, y1, 0.01f }, { x1, y1, 0.01f }, { x0, y0, 0.01f }, { x1, y0, 0.01f } };
+	const float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u0, v1 }, { u1, v1 } };
+	add_quad_uv(b, p, uv, col);
+}
+
+static void add_sprite_natural(Builder *b, uint32_t sprite, float cx, float cy, const float col[3])
+{
+	add_sprite(b, sprite, cx, cy, (float)lobby_rects[sprite].w, (float)lobby_rects[sprite].h, col);
+}
+
+static float smooth01(float t)
+{
+	if (t < 0.0f)
+		t = 0.0f;
+	if (t > 1.0f)
+		t = 1.0f;
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static void scale3(float out[3], const float in[3], float k)
+{
+	out[0] = in[0] * k;
+	out[1] = in[1] * k;
+	out[2] = in[2] * k;
+}
+
+static uint32_t fade_argb(uint32_t rgb, float k)
+{
+	if (k < 0.0f)
+		k = 0.0f;
+	if (k > 1.0f)
+		k = 1.0f;
+	const uint32_t r = (uint32_t)((float)((rgb >> 16) & 0xFF) * k);
+	const uint32_t g = (uint32_t)((float)((rgb >> 8) & 0xFF) * k);
+	const uint32_t bl = (uint32_t)((float)(rgb & 0xFF) * k);
+	return 0xFF000000u | (r << 16) | (g << 8) | bl;
+}
+
+static void spawn_ember(Ember *e, bool scattered)
+{
+	e->x = LOBBY_FOGUEIRA_X + (rnd() - 0.5f) * 70.0f;
+	e->y = LOBBY_FOGUEIRA_Y + 10.0f - (scattered ? rnd() * 260.0f : 0.0f);
+	e->vx = 6.0f + rnd() * 26.0f;
+	e->vy = -(26.0f + rnd() * 54.0f);
+	e->max_life = 2.0f + rnd() * 3.5f;
+	e->life = scattered ? e->max_life * rnd() : e->max_life;
+	e->size = 2.0f + rnd() * 3.0f;
+}
+
+static void reset_embers(void)
+{
+	for (uint32_t i = 0; i < EMBERS; i++)
+		spawn_ember(&embers[i], true);
+}
+
+static void update_embers(void)
+{
+	for (uint32_t i = 0; i < EMBERS; i++) {
+		Ember *const e = &embers[i];
+		e->life -= DT;
+		if (e->life <= 0.0f) {
+			spawn_ember(e, false);
+			continue;
+		}
+		e->x += (e->vx + sinf(menu.time * 2.0f + (float)i) * 14.0f) * DT;
+		e->y += e->vy * DT;
+	}
+}
+
+// Passo de um eixo (-1, 0 ou 1) so quando ele muda: segurar o direcional nao pula varios itens.
+static int32_t axis_step(int32_t *previous, int32_t now)
+{
+	const int32_t step = now != 0 && now != *previous ? now : 0;
+	*previous = now;
+	return step;
+}
+
+static void open_lobby(void)
+{
+	menu.screen = SCREEN_LOBBY;
+	menu.selected = 0;
+	menu.fade = 0.0f;
+	menu.action = ACTION_NONE;
+	menu.bar_y = LOBBY_JOGAR_CY - 3.0f;
+}
+
+static float lobby_item_y(int32_t index)
+{
+	static const float y[LOBBY_ITEMS] = { LOBBY_JOGAR_CY, LOBBY_CONFIG_CY, LOBBY_SAIR_CY };
+	return y[index];
+}
+
+static void start_game(void)
+{
+	reset_game();
+	menu.screen = SCREEN_GAME;
+	menu.action = ACTION_NONE;
+}
+
+static void menu_update(const INPUT_STATE *input, uint16_t pressed)
+{
+	static int32_t previous_y;
+	static int32_t previous_x;
+	menu.time += DT;
+	update_embers();
+	if (menu.action != ACTION_NONE) {
+		// Saindo do lobby: escurece e so entao age.
+		menu.fade -= DT / 0.35f;
+		if (menu.fade <= 0.0f) {
+			menu.fade = 0.0f;
+			if (menu.action == ACTION_PLAY)
+				start_game();
+		}
+		return;
+	}
+	menu.fade += DT / 0.8f;
+	if (menu.fade > 1.0f)
+		menu.fade = 1.0f;
+	const uint16_t held = (uint16_t)input->gamepad.buttons;
+	const float ly = stick(input->gamepad.thumb_ly);
+	const float lx = stick(input->gamepad.thumb_lx);
+	int32_t now_y = 0;
+	if ((held & INPUT_GAMEPAD_DPAD_UP) || ly > 0.6f)
+		now_y = -1;
+	else if ((held & INPUT_GAMEPAD_DPAD_DOWN) || ly < -0.6f)
+		now_y = 1;
+	int32_t now_x = 0;
+	if ((held & INPUT_GAMEPAD_DPAD_LEFT) || lx < -0.6f)
+		now_x = -1;
+	else if ((held & INPUT_GAMEPAD_DPAD_RIGHT) || lx > 0.6f)
+		now_x = 1;
+	const int32_t step_y = axis_step(&previous_y, now_y);
+	const int32_t step_x = axis_step(&previous_x, now_x);
+	const bool confirm = (pressed & INPUT_GAMEPAD_A) || (pressed & INPUT_GAMEPAD_START);
+	const bool back = (pressed & INPUT_GAMEPAD_B) != 0;
+	if (menu.screen == SCREEN_LOBBY) {
+		menu.selected = (menu.selected + step_y + (int32_t)LOBBY_ITEMS) % (int32_t)LOBBY_ITEMS;
+		const float target = lobby_item_y(menu.selected) - 3.0f;
+		menu.bar_y += (target - menu.bar_y) * 0.28f;
+		if (pressed & INPUT_GAMEPAD_BACK) {
+			menu.action = ACTION_QUIT;
+		} else if (confirm) {
+			if (menu.selected == 0) {
+				menu.action = ACTION_PLAY;
+			} else if (menu.selected == 1) {
+				menu.screen = SCREEN_SETTINGS;
+				menu.setting = 0;
+			} else {
+				menu.action = ACTION_QUIT;
+			}
+		}
+		return;
+	}
+	// Configuracao: sensibilidade do olhar, olhar vertical invertido e voltar.
+	menu.setting = (menu.setting + step_y + (int32_t)SETTINGS_ITEMS) % (int32_t)SETTINGS_ITEMS;
+	if (menu.setting == 0) {
+		look_sensitivity += step_x;
+		if (look_sensitivity < (int32_t)SENS_MIN)
+			look_sensitivity = SENS_MIN;
+		if (look_sensitivity > (int32_t)SENS_MAX)
+			look_sensitivity = SENS_MAX;
+	} else if (menu.setting == 1) {
+		if (step_x != 0 || confirm)
+			look_inverted = !look_inverted;
+	} else if (confirm) {
+		menu.screen = SCREEN_LOBBY;
+	}
+	if (back)
+		menu.screen = SCREEN_LOBBY;
+	menu.bar_y += ((menu.screen == SCREEN_SETTINGS ? 262.0f + 75.0f * (float)menu.setting : lobby_item_y(menu.selected))
+			      - menu.bar_y)
+		* 0.4f;
+}
+
+static void build_menu(void)
+{
+	for (uint32_t k = 0; k < 3; k++)
+		builder_reset(&menu_b[k]);
+	Builder *const bg = &menu_b[0];
+	Builder *const alpha = &menu_b[1];
+	Builder *const add = &menu_b[2];
+	const float f = smooth01(menu.fade);
+	const bool settings = menu.screen == SCREEN_SETTINGS;
+	float c[3];
+
+	// Fundo: a arte inteira; nas configuracoes fica mais escura para o painel ler bem.
+	{
+		scale3(c, ONE3, f * (settings ? 0.5f : 1.0f));
+		const float p[4][3] = { { -1, 1, 0.01f }, { 1, 1, 0.01f }, { -1, -1, 0.01f }, { 1, -1, 0.01f } };
+		const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+		add_quad_uv(bg, p, uv, c);
+	}
+
+	const float flicker = 0.85f + 0.15f * sinf(menu.time * 9.0f) * sinf(menu.time * 5.3f + 1.0f);
+	// Brilho da fogueira, respirando.
+	scale3(c, ONE3, f * 0.30f * flicker);
+	add_sprite(add, LOBBY_SPR_BRILHO, LOBBY_FOGUEIRA_X, LOBBY_FOGUEIRA_Y, 260.0f * (0.95f + 0.05f * flicker),
+		200.0f * (0.95f + 0.05f * flicker), c);
+	for (uint32_t i = 0; i < EMBERS; i++) {
+		const Ember *const e = &embers[i];
+		const float life = e->life / e->max_life;
+		const float k = f * smooth01(life * 3.0f) * (0.45f + 0.55f * life);
+		scale3(c, ONE3, k);
+		add_sprite(add, LOBBY_SPR_BRASA, e->x, e->y, e->size, e->size, c);
+	}
+
+	if (settings) {
+		scale3(c, ONE3, f);
+		add_sprite(alpha, LOBBY_SPR_PAINEL, 640.0f, 350.0f, 760.0f, 470.0f, c);
+		scale3(c, CREAM, f);
+		add_sprite_natural(alpha, LOBBY_SPR_CONFIG, 640.0f, 160.0f, c);
+		scale3(c, ONE3, f);
+		add_sprite(alpha, LOBBY_SPR_BARRA, 640.0f, menu.bar_y, 700.0f, 64.0f, c);
+		return;
+	}
+
+	// Barra de selecao, com a chama acima dela.
+	scale3(c, ONE3, f);
+	add_sprite_natural(alpha, LOBBY_SPR_BARRA, LOBBY_JOGAR_CX, menu.bar_y, c);
+	static const uint32_t labels[LOBBY_ITEMS] = { LOBBY_SPR_JOGAR, LOBBY_SPR_CONFIG, LOBBY_SPR_SAIR };
+	const float cx[LOBBY_ITEMS] = { LOBBY_JOGAR_CX, LOBBY_CONFIG_CX, LOBBY_SAIR_CX };
+	for (int32_t i = 0; i < (int32_t)LOBBY_ITEMS; i++) {
+		scale3(c, CREAM, f * (i == menu.selected ? 1.12f : 0.80f));
+		add_sprite_natural(alpha, labels[i], cx[i], lobby_item_y(i), c);
+	}
+	scale3(c, ONE3, f * flicker);
+	const float bob = sinf(menu.time * 3.0f) * 1.5f;
+	add_sprite(add, LOBBY_SPR_CHAMA, LOBBY_CHAMA_CX, menu.bar_y - (LOBBY_JOGAR_CY - 3.0f - LOBBY_CHAMA_CY) + bob,
+		(float)lobby_rects[LOBBY_SPR_CHAMA].w * (0.94f + 0.12f * flicker),
+		(float)lobby_rects[LOBBY_SPR_CHAMA].h * (0.94f + 0.12f * flicker), c);
+}
+
+static void draw_settings_text(void)
+{
+	if (!text_ok || menu.screen != SCREEN_SETTINGS)
+		return;
+	const float f = smooth01(menu.fade);
+	char value[16];
+	char *p = value;
+	put_str(&p, "< ");
+	p = put_int(p, look_sensitivity);
+	put_str(&p, " >");
+	*p = 0;
+	const uint32_t on = fade_argb(0xFFF0E2C8, f);
+	const uint32_t off = fade_argb(0xFFB8A98F, f);
+	const int32_t y[SETTINGS_ITEMS] = { 262 - 20, 337 - 20, 412 - 20 };
+	xsdk_text_draw(330, y[0], 2, menu.setting == 0 ? on : off, "Sensibilidade do olhar");
+	xsdk_text_draw(850, y[0], 2, menu.setting == 0 ? on : off, value);
+	xsdk_text_draw(330, y[1], 2, menu.setting == 1 ? on : off, "Inverter olhar vertical");
+	xsdk_text_draw(850, y[1], 2, menu.setting == 1 ? on : off, look_inverted ? "Sim" : "N\xC3\xA3o");
+	xsdk_text_draw(330, y[2], 2, menu.setting == 2 ? on : off, "Voltar");
+	xsdk_text_draw(330, 500, 1, fade_argb(0xFF9A8C75, f), "Cima/baixo escolhe   Esquerda/direita ajusta   A confirma   B volta");
 }
 
 static void draw(const Matrix *mvp, uint32_t set, uint32_t address, uint32_t width, uint32_t height)
@@ -529,6 +893,26 @@ static void draw(const Matrix *mvp, uint32_t set, uint32_t address, uint32_t wid
 	xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
 }
 
+static void draw_menu(uint32_t set, uint32_t address, uint32_t width, uint32_t height)
+{
+	static const Matrix identity = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } };
+	xsdk_gpu_set_target(width, height);
+	xsdk_gpu_set_shaders(&gfx.vertex, &gfx.pixel);
+	xsdk_built_shader_set_literals(&cave_vert);
+	xsdk_built_shader_set_literals(&cave_frag);
+	xsdk_gpu_set_vertex_constants(CAVE_VERT_PUSH, identity.m, CAVE_VERT_PUSH_REGISTERS);
+	xsdk_gpu_set_texture(CAVE_FRAG_SAMPLER_0_0, &gfx.lobby_bg, &gfx.clamp);
+	draw_mesh(&gfx.menu_bg[set]);
+	xsdk_gpu_set_texture(CAVE_FRAG_SAMPLER_0_0, &gfx.lobby_atlas, &gfx.clamp);
+	xsdk_gpu_set_blend(&gfx.blend_alpha);
+	draw_mesh(&gfx.menu_alpha[set]);
+	xsdk_gpu_set_blend(&gfx.blend_add);
+	draw_mesh(&gfx.menu_add[set]);
+	xsdk_gpu_set_blend(&gfx.blend_off);
+	draw_settings_text();
+	xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
+}
+
 static bool make_mesh(Mesh *m, uint32_t verts, uint32_t inds)
 {
 	m->v = xsdk_gpu_alloc(verts * STRIDE_BYTES);
@@ -537,6 +921,58 @@ static bool make_mesh(Mesh *m, uint32_t verts, uint32_t inds)
 		xsdk_log_write("caverna: xsdk_gpu_alloc falhou");
 		return false;
 	}
+	return true;
+}
+
+static bool make_lobby_texture(XsdkTexture *t, uint32_t format, uint32_t width, uint32_t height, const void *texels,
+	uint32_t row_bytes)
+{
+	const NTSTATUS status = xsdk_texture_create(t, format, width, height, 1, true);
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("caverna: textura do lobby falhou: 0x%08X", (unsigned)status);
+		return false;
+	}
+	xsdk_texture_upload(t, 0, texels, row_bytes);
+	xsdk_gpu_invalidate(t->address, t->size_bytes);
+	return true;
+}
+
+static bool make_lobby_assets(void)
+{
+	if (!make_lobby_texture(&gfx.lobby_bg, XSDK_FORMAT_R5G6B5, LOBBY_BG_W, LOBBY_BG_H, lobby_bg, LOBBY_BG_W * 2)
+		|| !make_lobby_texture(&gfx.lobby_atlas, XSDK_FORMAT_A8R8G8B8, LOBBY_ATLAS_W, LOBBY_ATLAS_H, lobby_atlas,
+			LOBBY_ATLAS_W * 4))
+		return false;
+	const XsdkSampler sampler = { .mag_filter = XSDK_FILTER_LINEAR,
+		.min_filter = XSDK_FILTER_LINEAR,
+		.mip_filter = XSDK_FILTER_POINT,
+		.address_u = XSDK_ADDRESS_CLAMP,
+		.address_v = XSDK_ADDRESS_CLAMP };
+	xsdk_texture_sampler_state(&gfx.clamp, &sampler);
+	const XsdkBlend off = { .color_source = XSDK_BLEND_ONE,
+		.color_dest = XSDK_BLEND_ZERO,
+		.color_op = XSDK_BLEND_OP_ADD,
+		.alpha_source = XSDK_BLEND_ONE,
+		.alpha_dest = XSDK_BLEND_ZERO,
+		.alpha_op = XSDK_BLEND_OP_ADD,
+		.write_mask = XSDK_WRITE_ALL };
+	const XsdkBlend alpha = { .color_source = XSDK_BLEND_SRC_ALPHA,
+		.color_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA,
+		.color_op = XSDK_BLEND_OP_ADD,
+		.alpha_source = XSDK_BLEND_ONE,
+		.alpha_dest = XSDK_BLEND_ZERO,
+		.alpha_op = XSDK_BLEND_OP_ADD,
+		.write_mask = XSDK_WRITE_ALL };
+	const XsdkBlend add = { .color_source = XSDK_BLEND_SRC_ALPHA,
+		.color_dest = XSDK_BLEND_ONE,
+		.color_op = XSDK_BLEND_OP_ADD,
+		.alpha_source = XSDK_BLEND_ONE,
+		.alpha_dest = XSDK_BLEND_ZERO,
+		.alpha_op = XSDK_BLEND_OP_ADD,
+		.write_mask = XSDK_WRITE_ALL };
+	xsdk_gpu_blend_state(&gfx.blend_off, &off);
+	xsdk_gpu_blend_state(&gfx.blend_alpha, &alpha);
+	xsdk_gpu_blend_state(&gfx.blend_add, &add);
 	return true;
 }
 
@@ -571,11 +1007,17 @@ static bool make_gfx(void)
 		.address_u = XSDK_ADDRESS_WRAP,
 		.address_v = XSDK_ADDRESS_WRAP };
 	xsdk_texture_sampler_state(&gfx.sampler, &sampler);
+	if (!make_lobby_assets())
+		return false;
 	if (!make_mesh(&gfx.world, STATIC_VERTS, STATIC_INDS))
 		return false;
-	for (uint32_t s = 0; s < SETS; s++)
+	for (uint32_t s = 0; s < SETS; s++) {
 		if (!make_mesh(&gfx.dyn[s], DYN_VERTS, DYN_INDS) || !make_mesh(&gfx.hud[s], HUD_VERTS, HUD_INDS))
 			return false;
+		if (!make_mesh(&gfx.menu_bg[s], MENU_VERTS, MENU_INDS) || !make_mesh(&gfx.menu_alpha[s], MENU_VERTS, MENU_INDS)
+			|| !make_mesh(&gfx.menu_add[s], MENU_VERTS, MENU_INDS))
+			return false;
+	}
 	build_world();
 	upload(&gfx.world, &world_b);
 	return true;
@@ -589,31 +1031,51 @@ static void run(uint32_t width, uint32_t height)
 		if (XamInputGetState(0, 0, &input) != ERROR_SUCCESS)
 			memset(&input, 0, sizeof input);
 		const uint16_t buttons = (uint16_t)input.gamepad.buttons;
-		if (buttons & INPUT_GAMEPAD_BACK)
-			break;
-		const uint16_t pressed = (uint16_t)(buttons & ~previous);
+		uint16_t pressed = (uint16_t)(buttons & ~previous);
 		previous = buttons;
-		update(&input, pressed);
+		if (menu.screen == SCREEN_GAME && (pressed & INPUT_GAMEPAD_BACK)) {
+			open_lobby();
+			pressed &= (uint16_t)~INPUT_GAMEPAD_BACK;
+		}
+		if (menu.screen == SCREEN_GAME) {
+			update(&input, pressed);
+		} else {
+			menu_update(&input, pressed);
+			if (menu.action == ACTION_QUIT && menu.fade <= 0.0f)
+				break;
+		}
 		const uint32_t set = frame % SETS;
-		build_dynamic();
-		build_hud();
-		upload(&gfx.dyn[set], &dyn_b);
-		upload(&gfx.hud[set], &hud_b);
+		const bool in_game = menu.screen == SCREEN_GAME;
+		if (in_game) {
+			build_dynamic();
+			build_hud();
+			upload(&gfx.dyn[set], &dyn_b);
+			upload(&gfx.hud[set], &hud_b);
+		} else {
+			build_menu();
+			upload(&gfx.menu_bg[set], &menu_b[0]);
+			upload(&gfx.menu_alpha[set], &menu_b[1]);
+			upload(&gfx.menu_add[set], &menu_b[2]);
+		}
 		uint32_t address;
 		const NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
 		if (!NT_SUCCESS(status)) {
 			xsdk_log_write("caverna: xsdk_present_begin falhou: 0x%08X", (unsigned)status);
 			return;
 		}
-		const Matrix mvp = camera_matrix(&player, (float)width / (float)height);
-		draw(&mvp, set, address, width, height);
+		if (in_game) {
+			const Matrix mvp = camera_matrix(&player, (float)width / (float)height);
+			draw(&mvp, set, address, width, height);
+		} else {
+			draw_menu(set, address, width, height);
+		}
 		xsdk_present_end();
 	}
 }
 
 int main(void)
 {
-	xsdk_log_write("caverna: analogico esquerdo anda, direito olha, A pula, X/RT ataca, Start reinicia, Back sai");
+	xsdk_log_write("caverna: lobby (Jogar/Configuracao/Sair); no jogo analogico esquerdo anda, direito olha, A pula, X/RT ataca, Start reinicia, Back volta ao lobby");
 	const NTSTATUS splash = xsdk_splash_show(SPLASH_MS);
 	if (!NT_SUCCESS(splash))
 		xsdk_log_write("caverna: xsdk_splash_show falhou: 0x%08X", (unsigned)splash);
@@ -625,6 +1087,7 @@ int main(void)
 	if (!make_gfx())
 		return 1;
 	reset_game();
+	reset_embers();
 	text_ok = NT_SUCCESS(xsdk_text_open());
 	if (!text_ok)
 		xsdk_log_write("caverna: xsdk_text_open falhou, sem texto");
@@ -639,6 +1102,8 @@ int main(void)
 	xsdk_present_close();
 	if (text_ok)
 		xsdk_text_close();
+	xsdk_texture_free(&gfx.lobby_atlas);
+	xsdk_texture_free(&gfx.lobby_bg);
 	xsdk_texture_free(&gfx.texture);
 	xsdk_shader_free(&gfx.pixel);
 	xsdk_shader_free(&gfx.vertex);
