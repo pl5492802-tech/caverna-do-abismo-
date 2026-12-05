@@ -27,7 +27,15 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=/opt/xsdk-gcc -DCMAKE_BUILD_TYPE=Release
           cmake --build build
-      - uses: actions/upload-artifact@v4
+                - name: Conferir executavel XEX
+        run: |
+          test -s build/cave.xex
+          ls -lh build/cave.xex
+
+      - name: Enviar XEX para Artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: Caverna-Aurora
-          path: build/default.xex
+          path: build/cave.xex
+          if-no-files-found: error
+          retention-days: 14
