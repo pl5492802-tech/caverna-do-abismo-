@@ -1,5 +1,5 @@
 // Caverna do Abismo 3D (port para Xbox 360 com xsdk): caverna de gelo, andar, pular, atacar e vencer os inimigos.
-// Abre no lobby (Jogar / Configuracao / Sair). No jogo: analogico esquerdo anda, direito olha, A pula, X ou RT ataca,
+// Abre no lobby (Jogar / Configuracao / Sair). Camera em terceira pessoa; personagem 3D com animacao de caminhada e golpe. No jogo: analogico esquerdo anda, direito controla camera, A pula, X ou RT ataca,
 // Start reinicia, Back volta ao lobby.
 
 #include <math.h>
@@ -58,7 +58,6 @@ static const float FIELD_OF_VIEW = 1.2f;
 static const float NEAR = 0.1f;
 static const float FAR = 120.0f;
 static const float PLAYER_RADIUS = 0.45f;
-static const float EYE = 1.7f;
 
 static const XsdkVertexElement layout[] = {
 	{ .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 0 },
@@ -106,7 +105,7 @@ typedef struct {
 } Enemy;
 
 typedef struct {
-	float x, y, z, vy, yaw, pitch, hp, attack, cooldown;
+	float x, y, z, vy, yaw, pitch, hp, attack, cooldown, move_time, move_amount;
 	bool won;
 } Player;
 
@@ -268,6 +267,26 @@ static void add_box(Builder *b, float cx, float cy, float cz, float hx, float hy
 	}
 }
 
+static void add_box_yaw(Builder *b, float cx, float cy, float cz, float hx, float hy, float hz, float yaw, const float col[3])
+{
+	const float centre[3] = { cx, cy, cz };
+	const float half[3] = { hx, hy, hz };
+	const float sn = sinf(yaw), cs = cosf(yaw);
+	for (uint32_t f = 0; f < 6; f++) {
+		float points[4][3];
+		for (uint32_t c = 0; c < 4; c++) {
+			const float across = c & 1 ? 1.0f : -1.0f;
+			const float up = c & 2 ? 1.0f : -1.0f;
+			float local_x = half[0] * (faces[f][0][0] + across * faces[f][1][0] + up * faces[f][2][0]);
+			float local_z = half[2] * (faces[f][0][2] + across * faces[f][1][2] + up * faces[f][2][2]);
+			points[c][0] = centre[0] + local_x * cs + local_z * sn;
+			points[c][1] = centre[1] + half[1] * (faces[f][0][1] + across * faces[f][1][1] + up * faces[f][2][1]);
+			points[c][2] = centre[2] - local_x * sn + local_z * cs;
+		}
+		add_quad(b, points, col, face_shade[f]);
+	}
+}
+
 static void add_rect(Builder *b, float x0, float y0, float x1, float y1, const float col[3])
 {
 	const float p[4][3] = { { x0, y1, 0.01f }, { x1, y1, 0.01f }, { x0, y0, 0.01f }, { x1, y0, 0.01f } };
@@ -295,9 +314,14 @@ static Matrix camera_matrix(const Player *p, float aspect)
 	const float fx = f / aspect;
 	const float fz = FAR / (NEAR - FAR);
 	const Matrix perspective = { { fx, 0, 0, 0, 0, f, 0, 0, 0, 0, fz, -1, 0, 0, NEAR * fz, 0 } };
-	const Matrix move = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -p->x, -(p->y + EYE), -p->z, 1 } };
-	const float cp = cosf(-p->pitch);
-	const float sp = sinf(-p->pitch);
+	// Camera em terceira pessoa: acompanha o personagem por tras e um pouco acima.
+	const float camera_x = p->x + sinf(p->yaw) * 6.2f;
+	const float camera_y = p->y + 3.1f;
+	const float camera_z = p->z + cosf(p->yaw) * 6.2f;
+	const Matrix move = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -camera_x, -camera_y, -camera_z, 1 } };
+	const float camera_pitch = -0.24f + p->pitch;
+	const float cp = cosf(-camera_pitch);
+	const float sp = sinf(-camera_pitch);
 	const Matrix turn_x = { { 1, 0, 0, 0, 0, cp, sp, 0, 0, -sp, cp, 0, 0, 0, 0, 1 } };
 	const float cy = cosf(-p->yaw);
 	const float sy = sinf(-p->yaw);
@@ -436,8 +460,13 @@ static void update(const INPUT_STATE *input, uint16_t pressed)
 	const float fwd_x = -sy;
 	const float fwd_z = -cy;
 	const float speed = input->gamepad.buttons & INPUT_GAMEPAD_LEFT_THUMB ? 9.0f : 6.0f;
-	player.x += (fwd_x * ly + cy * lx) * speed * DT;
-	player.z += (fwd_z * ly - sy * lx) * speed * DT;
+	const float move_x = fwd_x * ly + cy * lx;
+	const float move_z = fwd_z * ly - sy * lx;
+	player.x += move_x * speed * DT;
+	player.z += move_z * speed * DT;
+	player.move_amount = fminf(1.0f, sqrtf(move_x * move_x + move_z * move_z));
+	if (player.move_amount > 0.05f)
+		player.move_time += DT * (speed > 7.0f ? 13.0f : 9.0f);
 	push_out(&player.x, &player.z, PLAYER_RADIUS);
 	if (pressed & INPUT_GAMEPAD_A && player.y <= 0.0f)
 		player.vy = 7.5f;
@@ -508,6 +537,11 @@ static void build_dynamic(void)
 	static const float head_c[3] = { 0.85f, 0.35f, 0.25f };
 	static const float flash_c[3] = { 1.0f, 1.0f, 1.0f };
 	static const float slash_c[3] = { 0.9f, 0.9f, 1.0f };
+	static const float cloth_c[3] = { 0.30f, 0.22f, 0.16f };
+	static const float leather_c[3] = { 0.18f, 0.13f, 0.10f };
+	static const float skin_c[3] = { 0.72f, 0.48f, 0.34f };
+	static const float hair_c[3] = { 0.24f, 0.15f, 0.09f };
+	static const float steel_c[3] = { 0.68f, 0.72f, 0.78f };
 	builder_reset(&dyn_b);
 	for (uint32_t i = 0; i < ENEMIES; i++) {
 		const Enemy *const e = &enemies[i];
@@ -516,9 +550,25 @@ static void build_dynamic(void)
 		add_box(&dyn_b, e->x, 0.8f, e->z, 0.45f, 0.8f, 0.45f, e->flash > 0.0f ? flash_c : body_c);
 		add_box(&dyn_b, e->x, 1.95f, e->z, 0.3f, 0.3f, 0.3f, e->flash > 0.0f ? flash_c : head_c);
 	}
+	// Personagem jogavel 3D baseado na referencia: cabelo castanho, tronco e membros expostos, shorts de tecido gasto e espada.
+	const float a = player.yaw;
+	const float walk = sinf(player.move_time) * player.move_amount;
+	const float leg_l = walk * 0.24f;
+	const float leg_r = -walk * 0.24f;
+	const float arm_swing = -walk * 0.18f;
+	const float attack_pose = player.attack > 0.0f ? 1.0f : 0.0f;
+	add_box_yaw(&dyn_b, player.x, player.y + 1.05f, player.z, 0.38f, 0.52f, 0.23f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x, player.y + 1.72f, player.z, 0.25f, 0.27f, 0.24f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x, player.y + 1.91f, player.z + 0.02f, 0.28f, 0.13f, 0.27f, a, hair_c);
+	add_box_yaw(&dyn_b, player.x, player.y + 0.55f, player.z, 0.39f, 0.22f, 0.25f, a, cloth_c);
+	add_box_yaw(&dyn_b, player.x, player.y + 0.72f, player.z, 0.40f, 0.055f, 0.26f, a, leather_c);
+	add_box_yaw(&dyn_b, player.x - cosf(a) * 0.49f, player.y + 1.13f + arm_swing, player.z + sinf(a) * 0.49f, 0.14f, 0.40f, 0.15f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x + cosf(a) * 0.49f, player.y + 1.13f - arm_swing - attack_pose * 0.22f, player.z - sinf(a) * 0.49f - attack_pose * 0.28f, 0.14f, 0.40f, 0.15f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x - 0.17f * cosf(a) + sinf(a) * leg_l, player.y + 0.43f, player.z + 0.17f * sinf(a) + cosf(a) * leg_l, 0.16f, 0.43f, 0.18f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x + 0.17f * cosf(a) + sinf(a) * leg_r, player.y + 0.43f, player.z - 0.17f * sinf(a) + cosf(a) * leg_r, 0.16f, 0.43f, 0.18f, a, skin_c);
+	add_box_yaw(&dyn_b, player.x + cosf(a) * 0.53f, player.y + 0.82f, player.z - sinf(a) * 0.53f - cosf(a) * attack_pose * 0.72f, 0.045f, 0.045f, 0.58f, a, steel_c);
 	if (player.attack > 0.0f)
-		add_box(&dyn_b, player.x - sinf(player.yaw) * 1.6f, player.y + 1.2f, player.z - cosf(player.yaw) * 1.6f,
-			0.5f, 0.08f, 0.5f, slash_c);
+		add_box_yaw(&dyn_b, player.x - sinf(a) * 1.15f, player.y + 1.25f, player.z - cosf(a) * 1.15f, 0.72f, 0.07f, 0.16f, a + 0.35f, slash_c);
 }
 
 static void build_hud(void)
@@ -1075,7 +1125,7 @@ static void run(uint32_t width, uint32_t height)
 
 int main(void)
 {
-	xsdk_log_write("caverna: lobby (Jogar/Configuracao/Sair); no jogo analogico esquerdo anda, direito olha, A pula, X/RT ataca, Start reinicia, Back volta ao lobby");
+	xsdk_log_write("caverna: lobby (Jogar/Configuracao/Sair); camera terceira pessoa; analogico esquerdo anda, direito controla camera, A pula, X/RT ataca, Start reinicia, Back volta ao lobby");
 	const NTSTATUS splash = xsdk_splash_show(SPLASH_MS);
 	if (!NT_SUCCESS(splash))
 		xsdk_log_write("caverna: xsdk_splash_show falhou: 0x%08X", (unsigned)splash);

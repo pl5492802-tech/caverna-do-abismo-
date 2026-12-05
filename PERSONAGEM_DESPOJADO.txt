@@ -1,0 +1,10 @@
+Personagem jogavel - referencia enviada
+
+Arquivo de referencia visual: assets/personagem_despojado_referencia.png
+O personagem foi integrado ao jogo como modelo 3D low-poly procedural, seguindo a referencia: cabelo castanho, tronco e membros expostos, shorts de tecido marrom gasto e espada. O modelo e montado em pecas 3D no codigo e aparece na camera em terceira pessoa.
+
+Movimentos: caminhada/corrida com animacao alternada das pernas e balanco dos bracos; pulo com gravidade; ataque com movimento do braco/espada, efeito visual e dano em inimigos a frente.
+
+Controles: analogico esquerdo movimenta; analogico direito controla a camera; A pula; X ou RT ataca; clique no analogico esquerdo corre; Start reinicia; Back retorna ao lobby.
+
+A imagem enviada permanece em assets como referencia. Ela nao e um modelo 3D rigado; o modelo jogavel foi criado proceduralmente para o renderizador atual do Xbox 360.
